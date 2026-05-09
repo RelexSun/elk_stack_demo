@@ -1,0 +1,159 @@
+version: '3.8'
+
+# =============================================================================
+# ELK Stack + Filebeat + Spring Boot - Docker Compose
+#
+# Services:
+#   elasticsearch  - stores and indexes all log data
+#   logstash       - receives from Filebeat, transforms, ships to Elasticsearch
+#   kibana         - visualizes logs stored in Elasticsearch
+#   filebeat       - tails log files, ships to Logstash (the NEW piece)
+#   app            - Spring Boot demo application
+#
+# Full data flow:
+#   app writes JSON → shared volume (app_logs)
+#   filebeat tails  → logstash:5044 (Beats protocol)
+#   logstash ships  → elasticsearch:9200
+#   kibana reads    ← elasticsearch:9200
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # ELASTICSEARCH
+  # ---------------------------------------------------------------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\\|yellow\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - elk
+
+  # ---------------------------------------------------------------------------
+  # LOGSTASH
+  # Now listens on 5044 (Beats protocol) instead of 5000 (raw TCP).
+  # The Beats protocol adds acknowledgements — Logstash tells Filebeat
+  # when each batch is safely written, so Filebeat can advance its registry.
+  # ---------------------------------------------------------------------------
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.12.0
+    container_name: logstash
+    volumes:
+      - ./logstash/pipeline:/usr/share/logstash/pipeline:ro
+    ports:
+      - "5044:5044"     # Beats input — Filebeat connects here
+      - "9600:9600"     # Logstash monitoring API
+    environment:
+      - LS_JAVA_OPTS=-Xms256m -Xmx256m
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - elk
+
+  # ---------------------------------------------------------------------------
+  # KIBANA
+  # ---------------------------------------------------------------------------
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.12.0
+    container_name: kibana
+    ports:
+      - "5601:5601"
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:5601/api/status | grep -q 'available'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - elk
+
+  # ---------------------------------------------------------------------------
+  # FILEBEAT
+  # Lightweight log shipper (~50MB RAM, written in Go).
+  # Tails the app's log file from the shared volume and ships to Logstash.
+  #
+  # Critical volumes:
+  #   app_logs   - shared with 'app' service; Filebeat reads, app writes
+  #   fb_registry - persists Filebeat's registry across container restarts
+  #                 (registry = file offsets, enables resumption after crash)
+  # ---------------------------------------------------------------------------
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.12.0
+    container_name: filebeat
+    user: root                          # Needs root to read other containers' log files
+    volumes:
+      - ./filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - app_logs:/var/log/app:ro        # READ the app's log files (read-only)
+      - fb_registry:/var/lib/filebeat   # Persist registry so offsets survive restarts
+    depends_on:
+      - logstash
+      - app
+    command: filebeat -e -strict.perms=false
+    #                    ^^^^^^^^^^^^^^^^^^^ disable strict permission check
+    #                    (needed when mounting config files on some platforms)
+    networks:
+      - elk
+
+  # ---------------------------------------------------------------------------
+  # SPRING BOOT APPLICATION
+  # Writes JSON logs to /var/log/app/ — picked up by Filebeat via shared volume.
+  # No longer has any direct connection to Logstash or Elasticsearch.
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: elk-demo-app
+    ports:
+      - "8080:8080"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+    volumes:
+      - app_logs:/var/log/app           # WRITE log files here; Filebeat reads from same volume
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - elk
+
+# ---------------------------------------------------------------------------
+# Volumes
+# ---------------------------------------------------------------------------
+volumes:
+  elasticsearch_data:
+    driver: local
+
+  # Shared log volume between app (write) and filebeat (read)
+  app_logs:
+    driver: local
+
+  # Filebeat registry — survives container restarts
+  # Without this, Filebeat would re-ship ALL logs from the start on every restart
+  fb_registry:
+    driver: local
+
+# ---------------------------------------------------------------------------
+# Network
+# ---------------------------------------------------------------------------
+networks:
+  elk:
+    driver: bridge

@@ -1,0 +1,91 @@
+# =============================================================================
+# filebeat.yml
+#
+# Filebeat is a lightweight log shipper (written in Go, ~50MB RAM).
+# It tails log files and ships them reliably to Logstash (or Elasticsearch).
+#
+# Flow:
+#   Spring Boot writes JSON → /var/log/app/elk-demo.log
+#   Filebeat tails that file → ships to Logstash:5044
+#   Logstash processes       → Elasticsearch
+#
+# Key advantage over direct TCP:
+#   Filebeat tracks the last shipped byte in a registry file.
+#   If Logstash is temporarily down, Filebeat pauses and resumes
+#   exactly where it left off — zero log loss.
+# =============================================================================
+
+filebeat.inputs:
+
+  - type: log
+    enabled: true
+
+    # Path must match the shared Docker volume mount
+    paths:
+      - /var/log/app/elk-demo.log
+      - /var/log/app/elk-demo.*.log   # also pick up rolled-over daily files
+
+    # Tell Filebeat these are JSON lines (one JSON object per line)
+    # — matches LogstashEncoder output format
+    json:
+      keys_under_root: true       # Promote JSON fields to top-level (not nested under "json")
+      overwrite_keys: true        # JSON fields override Filebeat's own fields on conflict
+      add_error_key: true         # Add "error.message" if JSON parsing fails
+      #
+      # REQUIRED when combining json + multiline:
+      # Filebeat needs to know which JSON field holds the raw text it should
+      # apply the multiline pattern against. LogstashEncoder writes the human
+      # readable log text into the "message" field — so we point here.
+      message_key: message
+
+    # Tag all events from this input so you can filter in Kibana
+    tags: ["elk-demo", "spring-boot"]
+
+    # Extra fields added to every event
+    fields:
+      service: elk-demo-app
+      log_type: application
+    fields_under_root: true       # Merge fields at root level (not nested under "fields")
+
+    # Multiline: collapse Java stack traces into a single log event.
+    # A stack trace looks like:
+    #   ERROR - something failed
+    #       at com.example.Foo.bar(Foo.java:42)   ← these lines start with whitespace/tab
+    #       at java.base/...
+    # Without this, each "at ..." line would become a separate Elasticsearch document.
+    # Filebeat applies this pattern against the value of json.message_key above.
+    multiline:
+      type: pattern
+      pattern: '^\s'              # Lines starting with whitespace are continuations
+      negate: false
+      match: after                # Append them to the previous (non-indented) line
+
+# =============================================================================
+# Filebeat registry
+# Stores the offset (byte position) of the last successfully shipped line
+# per file. This is what enables resumption after a crash or restart.
+# =============================================================================
+filebeat.registry.path: /var/lib/filebeat/registry
+
+# =============================================================================
+# OUTPUT: Logstash
+# Filebeat ships to Logstash on port 5044 (the Beats input protocol).
+# This is separate from port 5000 (which was used for the old TCP appender).
+# =============================================================================
+output.logstash:
+  hosts: ["logstash:5044"]
+
+  # Backpressure handling: if Logstash is slow/down, Filebeat queues up to
+  # 2048 events in memory before applying backpressure to file reading.
+  bulk_max_size: 2048
+
+# =============================================================================
+# Logging config for Filebeat itself
+# =============================================================================
+logging:
+  level: info
+  to_files: true
+  files:
+    path: /var/log/filebeat
+    name: filebeat.log
+    keepfiles: 3

@@ -1,0 +1,30 @@
+# this actual JSON formatting is handled by logback-spring.xml
+# which ships logs to Logstash via TCP
+logging: # Logging configuration
+  level:
+    root: info
+    com.sun.elk_stack_demo: debug
+
+spring:
+  application:
+    name: elk_stack_demo
+
+# Actuator - expose all endpoints for monitoring
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus,loggers
+  endpoint:
+    health:
+      show-details: always
+  info:
+    env:
+      enabled: true
+
+# App info exposed via /actuator/info
+info:
+  app:
+    name: ELK Demo Application
+    description: Spring Boot app demonstrating ELK Stack integration
+    version: 1.0.0
